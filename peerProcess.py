@@ -32,10 +32,10 @@ def loadPeerInfo(selfID, filepath="PeerInfo.cfg"):
         for line in f:
             peerInfo = line.strip().split()
             if len(peerInfo) == 4:
-                peerID = int(peerInfo[0])
-                peers[peerID] = {"hostname": peerInfo[1], "port": int(peerInfo[2]), "hasFile": int(peerInfo[3])}
-                if peerID == selfID:
-                    selfInfo = peers[peerID]
+                loadPeerID = int(peerInfo[0])
+                peers[loadPeerID] = {"hostname": peerInfo[1], "port": int(peerInfo[2]), "hasFile": int(peerInfo[3])}
+                if loadPeerID == selfID:
+                    selfInfo = peers[loadPeerID]
             else:
                 print(f"Error: Invalid peer info on PeerInfo.cfg")
                 return "-1", "-1"
@@ -49,11 +49,10 @@ class PeerProcess:
         self.selfInfo, self.peerInfo = loadPeerInfo(peerID)
 
         # Error return on loading either config file. Print statement will clarify which/why
-        if self.peerID == "-1" or self.selfInfo == "-1":
+        if not self.selfInfo or self.peerID == "-1" or self.selfInfo == "-1":
             sys.exit(1)
 
         # Use peerLogger class to init log file and log messages
-        # TODO update logger calls
         self.logger = Logger(self.peerID)
 
         # Make subdirectory for peer
@@ -93,18 +92,20 @@ class PeerProcess:
             while not self.isFinished():
                 time.sleep(1)
         except Exception as e:
+            print(f"Error running PeerProcess, {e}")
             return
 
+    # TODO: Add finishing details here
     def isFinished(self):
         return False
 
-    def evaluateInterest(self, peerID):
-        if peerID not in self.neighborBitfields:
+    def evaluateInterest(self, evalPeerID):
+        if evalPeerID not in self.neighborBitfields:
             return False
 
-        neighborField = self.neighborBitfields[peerID]
+        neighborField = self.neighborBitfields[evalPeerID]
 
-        # check each bit in bitfield to see if neighbor has something we dont
+        # check each bit in bitfield to see if neighbor has something we don't
         for i in range(self.pieceCount):
             byteIndex = i // 8
             bitIndex = 7 - (i % 8)
@@ -117,7 +118,7 @@ class PeerProcess:
             neighborByte = (neighborField[byteIndex] >> bitIndex) & 1
             selfByte = (self.bitfield[byteIndex] >> bitIndex) & 1
 
-            # if we dont have a bit but the neightbor does, record them
+            # if we don't have a bit but the neighbor does, record them
             if neighborByte and not selfByte:
                 return True
         return False
@@ -127,7 +128,7 @@ class PeerProcess:
         # Chapter 3 (Page 194) Recommends threading for socket connections.
         # tldr, Use 1 process, create a new thread with a new connection socket for each client connection
         def listenerThread():
-            # Uses textbook exampleon page 156, and geeksforgeeks for python translation
+            # Uses textbook example on page 156, and geeks-for-geeks for python translation
             # https://www.geeksforgeeks.org/python/socket-programming-multi-threading-python/
             mySocket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             mySocket.bind((self.selfInfo["hostname"], self.selfInfo["port"]))
@@ -137,7 +138,7 @@ class PeerProcess:
                 clientSocket, address = mySocket.accept()
                 start_new_thread(self.incomingConnection, (clientSocket,))
 
-        # starts a new thread for each client. Use _threat built in feature
+        # starts a new thread for each client. Use _threat built-in feature
         start_new_thread(listenerThread, ())
 
     def incomingConnection(self, clientSocket):
@@ -146,20 +147,20 @@ class PeerProcess:
             rawHandshakeBytes = clientSocket.recv(32)
             recvPeerID = messages.parse_handshake_message(rawHandshakeBytes)
 
-            # TODO: Error handling. Specific to failed peerID
+            if recvPeerID is None:
+                clientSocket.close()
+                return
 
             self.logger.log_connection_received(recvPeerID)
 
             # sendall(bytes[, flags]) notation: https://docs.python.org/3/library/socket.html
             clientSocket.sendall(messages.create_handshake_message(self.peerID))
 
-            # TODO: Check handshake works. Temp check for message not being empty (that may be enough tbh)
-            if len(self.bitfield) == 0:
-                clientSocket.close()
-                return
+            # only send bitfield if exists. Cannot return/close, as need to continue message exchange
+            if len(self.bitfield) != 0:
+                clientSocket.sendall(messages.create_bitfield_message(bytes(self.bitfield)))
 
             self.neighborSockets[recvPeerID] = clientSocket
-            clientSocket.sendall(messages.create_bitfield_message(bytes(self.bitfield)))
             start_new_thread(self.messageExchange, (recvPeerID, clientSocket))
         except Exception as e:
             print(f"Error handling an incoming connection: {e}")
@@ -167,14 +168,12 @@ class PeerProcess:
 
     def connectPrevPeers(self):
         # Check the list of active peers. If existed beforehand, make a connection
-        for peerID, info in self.peerInfo.items():
-            if peerID < self.peerID:
-                while True: # TODO: better way to end conneciton attempts. Likely result in infinite checks w. 1 second delays
+        for activePeerID, info in self.peerInfo.items():
+            if activePeerID < self.peerID:
+                while True: # TODO: better way to end connection attempts. Likely result in infinite checks w. 1 second delays
                     try:
                         mySocket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                         mySocket.connect((info["hostname"], info["port"]))
-
-                        self.logger.log_connection_made(peerID)
 
                         # The length of the handshake message is 32 bytes.
                         mySocket.sendall(messages.create_handshake_message(self.peerID))
@@ -182,23 +181,29 @@ class PeerProcess:
                         recvPeerID = messages.parse_handshake_message(recvHandshakeBytes)
 
                         # sanity check: correct peerID, don't send incorrect info to client
-                        if recvPeerID != peerID:
+                        if recvPeerID is None or recvPeerID != activePeerID:
                             mySocket.close()
                             break
 
+                        self.logger.log_connection_made(activePeerID)
+
+                        if len(self.bitfield) != 0:
+                            mySocket.sendall(messages.create_bitfield_message(bytes(self.bitfield)))
+
                         self.neighborSockets[recvPeerID] = mySocket
-                        mySocket.sendall(messages.create_bitfield_message(bytes(self.bitfield)))
-                        start_new_thread(self.messageExchange, (peerID, mySocket))
+                        start_new_thread(self.messageExchange, (activePeerID, mySocket))
                         break
                     except socket.error:
                         time.sleep(1)
+                    except Exception as e:
+                        print(f"Error connecting to peer {activePeerID}, {e}")
 
     # Helper function to select a random piece to request
-    def requestMissingPiece(self, peerID):
-        if peerID not in self.neighborBitfields:
+    def requestMissingPiece(self, neighborID):
+        if neighborID not in self.neighborBitfields:
             return None
 
-        neighborField = self.neighborBitfields[peerID]
+        neighborField = self.neighborBitfields[neighborID]
         available = []
 
         for i in range(self.pieceCount):
@@ -232,16 +237,13 @@ class PeerProcess:
                 # TODO: REMOVE TEMP TEST MESSAGE
                 print(f"Peer {self.peerID} waiting for a message from {peerID}")
 
-                type, payload = messages.read_message(clientSocket)
+                msgType, payload = messages.read_message(clientSocket)
 
-                # TODO: REMOVE TEMP TEST MESSAGE
-                print(f"Peer {self.peerID}, Type {type}, Payload {payload if payload else None}")
-
-                if type is None:
+                if msgType is None:
                     break
 
                 # TODO: Finish cases for each message type
-                match type:
+                match msgType:
                     case messages.Choke:
                         self.logger.log_choking(peerID)
                         self.peerInterested[peerID] = False
