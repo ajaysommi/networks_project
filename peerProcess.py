@@ -215,6 +215,17 @@ class PeerProcess:
                 return None
         return random.choice(available)
 
+    # TODO: Add to end of piece to update neighbor's lists
+    def updateHave(self, pieceIndex):
+        msg = messages.create_have_message(pieceIndex)
+
+        for loopID, loopSocket in list(self.neighborSockets.items()):
+            try:
+                loopSocket.sendall(msg)
+            except Exception as e:
+                print(f"Error sending 'have' to neighbor {loopID}, {e}")
+
+
     def messageExchange(self, peerID, clientSocket):
         try:
             while True:
