@@ -138,6 +138,15 @@ def create_piece_message(pieceIndex, pieceContent):
 
     return message
 
+def recv_exact(recvSocket, numBytes):
+    data = bytearray()
+    while len(data) < numBytes:
+        packet = recvSocket.recv(numBytes - len(data))
+        if not packet:
+            return None
+        data.extend(packet)
+    return bytes(data)
+
 def read_message(recvSocket):
     try:
         # Get header of message length
@@ -162,6 +171,6 @@ def read_message(recvSocket):
         payload = bytes(data[1:])
 
         return type, payload
-    except Exception:
+    except Exception as e:
         print(f"DEBUG EXCEPTION IN read_message: {e}")
         return None, None
