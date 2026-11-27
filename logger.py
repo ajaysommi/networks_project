@@ -1,10 +1,12 @@
 import os
 import time, datetime
+import threading
 
 class Logger:
     def __init__(self, peer_id):
         self.peer_id = peer_id
         self.log_file_path = f"log_peer_{peer_id}.log"
+        self._lock = threading.Lock()
         #Initialize file or check for existence
         with open(self.log_file_path, "w") as f:
             pass
@@ -15,8 +17,9 @@ class Logger:
     def write_log(self, message):
         timestamp = self.get_timestamp()
         try:
-            with open(self.log_file_path, "a") as f:
-                f.write(f"[{timestamp}]: {message}\n")
+            with self._lock:
+                with open(self.log_file_path, "a") as f:
+                    f.write(f"[{timestamp}]: {message}\n")
             return True
         except Exception as e:
             print(f"Error with writing log: {e}")
