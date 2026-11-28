@@ -2,10 +2,12 @@ import sys
 import os
 import time
 import socket
+import threading # to prevent duplicate requests
 from _thread import start_new_thread
 import random
 import messages
 from logger import Logger
+from file_manager import FileManager
 
 # remove if bitfield stuff is removed from init
 import math
@@ -64,6 +66,14 @@ class PeerProcess:
         self.pieceSize = int(self.commonConfig["PieceSize"])
         self.pieceCount = math.ceil(self.fileSize / self.pieceSize)
 
+        self.fileManager = FileManager(
+            peer_id=self.peerID,
+            filename=self.commonConfig["FileName"],
+            file_size=self.fileSize, # added additional parameters to FileManager to support Piece and Request
+            piece_size=self.pieceSize,
+            has_complete_file=bool(self.selfInfo["hasFile"])
+        )
+
         numBytes = math.ceil(self.pieceCount / 8)
         self.bitfield = bytearray(numBytes)
 
@@ -80,6 +90,8 @@ class PeerProcess:
         self.neighborSockets = {}
         # TODO: TEMP to communicate
         self.chokedByNeighbor = {}
+        self.requestPieces = {}
+        self.requestLock = threading.Lock() # added for the threading locks used.
 
         # TCP client/socket connections
         self.startListener()
@@ -200,25 +212,62 @@ class PeerProcess:
 
     # Helper function to select a random piece to request
     def requestMissingPiece(self, neighborID):
-        if neighborID not in self.neighborBitfields:
-            return None
+        #initially acquires lock before doing anything else
+        self.requestLock.acquire()
 
-        neighborField = self.neighborBitfields[neighborID]
-        available = []
-
-        for i in range(self.pieceCount):
-            byteIndex = i // 8
-            bitIndex = 7 - (i % 8)
-
-            neighborByte = (neighborField[byteIndex] >> bitIndex) & 1
-            selfByte = (self.bitfield[byteIndex] >> bitIndex) & 1
-
-            if neighborByte and not selfByte:
-                available.append(i)
-
-        if not available:
+        # beginning of try-catch block
+        try:
+            #tests each neighborid to check for contents returned
+            if neighborID in self.requestPieces:
                 return None
-        return random.choice(available)
+
+            if neighborID not in self.neighborBitfields:
+                return None
+
+            neighborField = self.neighborBitfields[neighborID]
+            piecesAvailable = [] # initialize empty array for available pieces for the future
+
+            # for loop for all pieces recieved to parse through each
+            for pieceIndex in range(self.pieceCount):
+                # individual bit/byte calculations for each of the items in the iteration
+                byteIndex = pieceIndex // 8
+                bitIndex = 7 - (pieceIndex % 8)
+
+                if byteIndex >= len(neighborField): # IMPORTANT: this prevents error from occuring with out of bounds
+                    continue
+
+                # more byte calculations below
+                selfByte = (self.bitfield[byteIndex] >> bitIndex) & 1
+                neighborByte = (neighborField[byteIndex] >> bitIndex) & 1
+
+                # base case that checks if this already requested or not
+                alreadyRequested = False
+
+                # loops through everything to check if the piece matches pieceindex, then the alreadyrequested sets
+                # to true, indicating that there's a match.
+                for requestedPiece in self.requestPieces.values():
+                    if requestedPiece == pieceIndex:
+                        alreadyRequested = True
+                        break
+
+                # adds the index to the available array
+                if selfByte == 0 and neighborByte == 1 and not alreadyRequested:
+                    piecesAvailable.append(pieceIndex)
+
+            # exits out if nothing is available
+            if len(piecesAvailable) == 0:
+                return None
+
+            #satisfies random selection strategy outlined in project document
+            selectedPiece = random.choice(piecesAvailable)
+            self.requestPieces[neighborID] = selectedPiece
+
+            return selectedPiece
+
+        finally:
+            #threading releases lock for another use
+            self.requestLock.release()
+
 
     # TODO: Add to end of piece to update neighbor's lists
     def updateHave(self, pieceIndex):
@@ -246,7 +295,19 @@ class PeerProcess:
                 match msgType:
                     case messages.Choke:
                         self.logger.log_choking(peerID)
-                        self.peerInterested[peerID] = False
+                        self.chokedByNeighbor[peerID] = True
+
+                        self.requestLock.acquire() # remove external locks
+
+                        # try-catch block to release lock
+                        try:
+                            if peerID in self.requestPieces:
+                                del self.requestPieces[peerID]
+
+                        # releases lock in finally block
+                        finally:
+                            self.requestLock.release()
+
                     case messages.Unchoke:
                         self.logger.log_unchoking(peerID)
 
@@ -301,34 +362,94 @@ class PeerProcess:
                             clientSocket.sendall(messages.create_not_interested_message())
 
                     case messages.Request:
-                        # TODO: NOT done, just temp to get some functionality
+                        #skips past if the length is strictly not equal to, even if its less than.
+                        if len(payload) != 4:
+                            continue
 
-                        # find and read piece: https://www.geeksforgeeks.org/python/python-os-path-join-method/
-                        index = int.from_bytes(payload, 'big')
-                        size = int(self.commonConfig["PieceSize"])
-                        path = os.path.join(self.directory, self.commonConfig["FileName"])
+                        pieceIndex = int.from_bytes(payload, 'big')
 
+                        #try-catch block to test and check content variable to see what was received
                         try:
-                            # binary file reading: https://www.geeksforgeeks.org/python/python-seek-function/
-                            with open(path, "rb") as f:
-                                f.seek(index * size)
-                                content = f.read(size)
-                            clientSocket.sendall(messages.create_piece_message(index, content))
+                            content = self.fileManager.read_piece(pieceIndex)
+
+                            if content is not None:
+                                pieceMessage = messages.create_piece_message(pieceIndex, content)
+                                clientSocket.sendall(pieceMessage)
+
+                        # exception message in exception handling
                         except Exception as e:
-                            print(f"Error reading piece {index}, error: {e}")
+                            print("Something went wrong in the request method!")
+
 
                     case messages.Piece:
-                        # TODO: NOT done, just temp to get some functionality
-                        pass
+                        # checks if length is less than 4 to skip past. (different from request case)
+                        if len(payload) < 4:
+                            continue
+
+                        # offset by 4 to capture actual message
+                        pieceIndex = int.from_bytes(payload[:4], 'big')
+                        content = payload[4:]
+
+                        #beginning of try-catch block
+                        try:
+                            saved = self.fileManager.write_piece(pieceIndex, content)
+
+                            if saved:
+                                #below performs all calculations for each byte/bit
+                                byteIndex = pieceIndex // 8
+                                bitIndex = 7 - (pieceIndex % 8)
+                                self.bitfield[byteIndex] |= (1 << bitIndex)
+
+                                self.updateHave(pieceIndex) #updates whatever respective component there
+
+                                print(f"successfully downloaded {pieceIndex}")
+
+                                if self.fileManager.is_complete():
+                                    print(f"{self.peerID} download complete")
+
+                            self.requestLock.acquire()
+
+                            # try-catch to deal with the locks/threading components we introduced earlier
+                            try:
+                                if self.requestPieces.get(peerID) == pieceIndex:
+                                    del self.requestPieces[peerID]
+
+                            finally:
+                                self.requestLock.release() #releases lock for future use
+
+
+                            #sets nextpiece to the requestmissingpiece with the peerid as the paramter
+                            if not self.chokedByNeighbor.get(peerID, True):
+                                nextpiece = self.requestMissingPiece(peerID)
+
+                                if nextpiece is not None:
+                                    clientSocket.sendall(messages.create_request_message(nextpiece))
+
+                        except (IndexError, ValueError, OSError) as e:
+                            print(f"error processing!")
+
+
                     case _:
                         print(f"Warning, message type not found, peerID: {peerID}, clientSocket: {clientSocket}")
                         pass
         except Exception as e:
             print(f"Warning, error in message exchange, peerID: {peerID}, clientSocket: {clientSocket}, exception: {e}")
         finally:
+            self.requestLock.acquire()
+
+            # try catch block to delete, if not releases lock for other uses
+            try:
+                if peerID in self.requestPieces:
+                    del self.requestPieces[peerID]
+
+            finally:
+                self.requestLock.release()
+
             if peerID in self.neighborSockets:
                 del self.neighborSockets[peerID]
+
             clientSocket.close()
+
         return
 
 if __name__ == "__main__":
