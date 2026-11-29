@@ -89,16 +89,17 @@ class PeerProcess:
         self.unchokingInterval = int(self.commonConfig["UnchokingInterval"])
         self.optimisticInterval = int(self.commonConfig["OptimisticUnchokingInterval"])
         self.stateLock = threading.Lock()
+        self.sendLock = threading.Lock()
 
         # track peer activity
         self.neighborBitfields = {}
         self.peerInterested = {}
+        self.imInterested = {}
         self.neighborSockets = {}
         self.preferredNeighbors = []
         self.bytesDownloadedFromNeighbor = {}
         self.neighborsChoked = {}
         self.optimisticUnchokedPeer = None
-        # TODO: TEMP to communicate
         self.chokedByNeighbor = {}
         self.requestPieces = {}
         self.requestLock = threading.Lock() # added for the threading locks used.
@@ -141,7 +142,22 @@ class PeerProcess:
 
     # TODO: Add finishing details here
     def isFinished(self):
-        return False
+        # check if self is complete
+        if not self.fileManager.is_complete():
+            return False
+
+        # iterate to check if every other peer is complete
+        for pid in self.peerInfo:
+            if pid == self.peerID:
+                continue
+
+            bitf = self.neighborBitfields.get(pid)
+            # check for the complete "1" for every peer
+            if bitf is None or sum(bin(b).count("1") for b in bitf) < self.pieceCount:
+                return False
+
+        # everyone is complete
+        return True
 
     def evaluateInterest(self, evalPeerID):
         if evalPeerID not in self.neighborBitfields:
@@ -316,14 +332,16 @@ class PeerProcess:
             #threading releases lock for another use
             self.requestLock.release()
 
+    def send(self, sock, msg):
+        with self.sendLock:
+            sock.sendall(msg)
 
-    # TODO: Add to end of piece to update neighbor's lists
     def updateHave(self, pieceIndex):
         msg = messages.create_have_message(pieceIndex)
 
         for loopID, loopSocket in list(self.neighborSockets.items()):
             try:
-                loopSocket.sendall(msg)
+                self.send(loopSocket, msg)
             except Exception as e:
                 print(f"Error sending 'have' to neighbor {loopID}, {e}")
 
@@ -341,7 +359,7 @@ class PeerProcess:
                     try:
                         peerSocket = self.neighborSockets.get(selectedPeerID)
                         if peerSocket:
-                            peerSocket.sendall(messages.create_unchoke_message())
+                            self.send(peerSocket, messages.create_unchoke_message())
                     except Exception as e:
                         print(f"Failed to get socket of Peer {selectedPeerID}: {e}")
 
@@ -356,7 +374,7 @@ class PeerProcess:
                     try:
                         peerSocket = self.neighborSockets.get(selectedPeerID)
                         if peerSocket:
-                            peerSocket.sendall(messages.create_choke_message())
+                            self.send(peerSocket, messages.create_choke_message())
                     except Exception as e:
                         print(f"Failed to get socket of Peer {selectedPeerID}: {e}")
                     # Set peerID in neighborsChoked dict to be true
@@ -389,7 +407,7 @@ class PeerProcess:
             try:
                 peerSocket = self.neighborSockets.get(chosenPeer)
                 if peerSocket:
-                    peerSocket.sendall(messages.create_unchoke_message())
+                    self.send(peerSocket, messages.create_unchoke_message())
             except Exception as e:
                 print(f"Failed to get socket of Peer {chosenPeer}: {e}")
 
@@ -398,7 +416,7 @@ class PeerProcess:
                 try:
                     peerSocket = self.neighborSockets.get(previousOptimalPeer)
                     if peerSocket:
-                        peerSocket.sendall(messages.create_choke_message())
+                        self.send(peerSocket, messages.create_choke_message())
                 except Exception as e:
                     print(f"Failed to get socket of Peer {previousOptimalPeer}: {e}")
 
@@ -467,7 +485,7 @@ class PeerProcess:
 
                         piece = self.requestMissingPiece(peerID)
                         if piece is not None:
-                            clientSocket.sendall(messages.create_request_message(piece))
+                            self.send(clientSocket, messages.create_request_message(piece))
                     case messages.Interested:
                         self.logger.log_interested_message(peerID)
                         self.peerInterested[peerID] = True
@@ -493,24 +511,24 @@ class PeerProcess:
 
                         # check to update interest in neighbor
                         if self.evaluateInterest(peerID):
-                            if not self.peerInterested.get(peerID, False):
-                                self.peerInterested[peerID] = True
-                                clientSocket.sendall(messages.create_interested_message())
+                            if not self.imInterested.get(peerID, False):
+                                self.imInterested[peerID] = True
+                                self.send(clientSocket, messages.create_interested_message())
                         else:
-                            if self.peerInterested.get(peerID, False):
-                                self.peerInterested[peerID] = False
-                                clientSocket.sendall(messages.create_not_interested_message())
+                            if self.imInterested.get(peerID, False):
+                                self.imInterested[peerID] = False
+                                self.send(clientSocket, messages.create_not_interested_message())
 
 
                     case messages.Bitfield:
                         self.neighborBitfields[peerID] = bytearray(payload)
 
                         if self.evaluateInterest(peerID):
-                            self.peerInterested[peerID] = True
-                            clientSocket.sendall(messages.create_interested_message())
+                            self.imInterested[peerID] = True
+                            self.send(clientSocket, messages.create_interested_message())
                         else:
-                            self.peerInterested[peerID] = False
-                            clientSocket.sendall(messages.create_not_interested_message())
+                            self.imInterested[peerID] = False
+                            self.send(clientSocket, messages.create_not_interested_message())
 
                     case messages.Request:
                         #skips past if the length is strictly not equal to, even if its less than.
@@ -525,7 +543,7 @@ class PeerProcess:
 
                             if content is not None:
                                 pieceMessage = messages.create_piece_message(pieceIndex, content)
-                                clientSocket.sendall(pieceMessage)
+                                self.send(clientSocket, pieceMessage)
 
                         # exception message in exception handling
                         except Exception as e:
@@ -575,7 +593,7 @@ class PeerProcess:
                                 nextpiece = self.requestMissingPiece(peerID)
 
                                 if nextpiece is not None:
-                                    clientSocket.sendall(messages.create_request_message(nextpiece))
+                                    self.send(clientSocket, messages.create_request_message(nextpiece))
 
                         except (IndexError, ValueError, OSError) as e:
                             print(f"error processing!")
@@ -612,3 +630,4 @@ if __name__ == "__main__":
     peerID = int(sys.argv[1])
     process = PeerProcess(peerID)
     process.run() # stop first process from closing immediately
+
