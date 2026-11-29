@@ -90,6 +90,7 @@ class PeerProcess:
         self.optimisticInterval = int(self.commonConfig["OptimisticUnchokingInterval"])
         self.stateLock = threading.Lock()
         self.sendLock = threading.Lock()
+        self.pieceLock = threading.Lock()
 
         # track peer activity
         self.neighborBitfields = {}
@@ -128,19 +129,16 @@ class PeerProcess:
         start_new_thread(preferredNeighborSelection, ())
         start_new_thread(optimisticTimeLoop, ())
 
-    # TODO: Logic to end process. temp for testing
     def run(self):
         try:
             # Start relevant timers
             self.startTimers()
-            # TODO: Peers only disconnect once every peer has all the files. Fix MUCH later
             while not self.isFinished():
                 time.sleep(1)
         except Exception as e:
             print(f"Error running PeerProcess, {e}")
             return
 
-    # TODO: Add finishing details here
     def isFinished(self):
         # check if self is complete
         if not self.fileManager.is_complete():
@@ -183,6 +181,19 @@ class PeerProcess:
                 return True
         return False
 
+    def updateInterest(self, pid):
+        sock = self.neighborSockets.get(pid)
+        if sock is None:
+            return
+        if self.evaluateInterest(pid):
+            if not self.imInterested.get(pid, False):
+                # status change, send interest
+                self.imInterested[pid] = True
+                self.send(sock, messages.create_interested_message())
+        elif self.imInterested.get(pid, False):
+            # status change, send disinterest
+            self.imInterested[pid] = False
+            self.send(sock, messages.create_not_interested_message())
 
     def startListener(self):
         # Chapter 3 (Page 194) Recommends threading for socket connections.
@@ -238,7 +249,7 @@ class PeerProcess:
         # Check the list of active peers. If existed beforehand, make a connection
         for activePeerID, info in self.peerInfo.items():
             if activePeerID < self.peerID:
-                while True: # TODO: better way to end connection attempts. Likely result in infinite checks w. 1 second delays
+                while True:
                     try:
                         mySocket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                         mySocket.connect((info["hostname"], info["port"]))
@@ -354,7 +365,7 @@ class PeerProcess:
             # Send unchoke messages to respective peers
             for selectedPeerID in tempPreferredNeighbors:
                 # Only send unchoke message if peer was not already in preferred neighbors
-                if selectedPeerID not in self.preferredNeighbors:
+                if self.neighborsChoked.get(selectedPeerID, True):
                     #Try sending unchoke message
                     try:
                         peerSocket = self.neighborSockets.get(selectedPeerID)
@@ -402,6 +413,7 @@ class PeerProcess:
             previousOptimalPeer = self.optimisticUnchokedPeer
             chosenPeer = random.choice(candidates)
             self.optimisticUnchokedPeer = chosenPeer
+            self.neighborsChoked[chosenPeer] = False
 
             # Send unchoke message to new optimistic neighbor
             try:
@@ -419,6 +431,7 @@ class PeerProcess:
                         self.send(peerSocket, messages.create_choke_message())
                 except Exception as e:
                     print(f"Failed to get socket of Peer {previousOptimalPeer}: {e}")
+                self.neighborsChoked[previousOptimalPeer] = True
 
             # Log change in optimistically unchoked neighbor
             self.logger.log_change_optimistic_unchoke(chosenPeer)
@@ -460,7 +473,6 @@ class PeerProcess:
                 if msgType is None:
                     break
 
-                # TODO: Finish cases for each message type
                 match msgType:
                     case messages.Choke:
                         self.logger.log_choking(peerID)
@@ -479,8 +491,6 @@ class PeerProcess:
 
                     case messages.Unchoke:
                         self.logger.log_unchoking(peerID)
-
-                        # TODO: TEMP to test message exchange
                         self.chokedByNeighbor[peerID] = False
 
                         piece = self.requestMissingPiece(peerID)
@@ -490,9 +500,6 @@ class PeerProcess:
                         self.logger.log_interested_message(peerID)
                         self.peerInterested[peerID] = True
 
-                        # TODO: commented test message
-                        #for loopID, loopSocket in self.neighborSockets.items():
-                        #    loopSocket.sendall(messages.create_unchoke_message())
                     case messages.NotInterested:
                         self.logger.log_not_interested_message(peerID)
                         self.peerInterested[peerID] = False
@@ -519,6 +526,11 @@ class PeerProcess:
                                 self.imInterested[peerID] = False
                                 self.send(clientSocket, messages.create_not_interested_message())
 
+                        if not self.chokedByNeighbor.get(peerID, True):
+                            req = self.requestMissingPiece(peerID)
+                            if req is not None:
+                                self.send(clientSocket, messages.create_request_message(req))
+
 
                     case messages.Bitfield:
                         self.neighborBitfields[peerID] = bytearray(payload)
@@ -533,6 +545,10 @@ class PeerProcess:
                     case messages.Request:
                         #skips past if the length is strictly not equal to, even if its less than.
                         if len(payload) != 4:
+                            continue
+
+                        # only serve unchoked neighbors
+                        if self.neighborsChoked.get(peerID, True):
                             continue
 
                         pieceIndex = int.from_bytes(payload, 'big')
@@ -564,18 +580,29 @@ class PeerProcess:
                             saved = self.fileManager.write_piece(pieceIndex, content)
 
                             if saved:
-                                #below performs all calculations for each byte/bit
-                                byteIndex = pieceIndex // 8
-                                bitIndex = 7 - (pieceIndex % 8)
-                                self.bitfield[byteIndex] |= (1 << bitIndex)
+                                # operate within pieceLock, stops other threads from having incorrect piececount log
+                                with self.pieceLock:
+                                    #below performs all calculations for each byte/bit
+                                    byteIndex = pieceIndex // 8
+                                    bitIndex = 7 - (pieceIndex % 8)
+                                    self.bitfield[byteIndex] |= (1 << bitIndex)
+
+                                    num_pieces = self.fileManager.get_count_owned_pieces()
+                                    self.logger.log_downloading_piece(peerID, pieceIndex, num_pieces)
+
+                                    # instead of completion check, use pieceCount to check for correct log (newest piece)
+                                    if num_pieces == self.pieceCount:
+                                        self.logger.log_completed_download()
 
                                 self.updateHave(pieceIndex) #updates whatever respective component there
 
-                                num_pieces = self.fileManager.get_count_owned_pieces()
-                                self.logger.log_downloading_piece(peerID, pieceIndex, num_pieces)
+                                # logic prior to pieceLock. had duplicate logging
+                                #if self.fileManager.is_complete():
+                                #    self.logger.log_completed_download()
 
-                                if self.fileManager.is_complete():
-                                    self.logger.log_completed_download()
+                                # check if interest still exists after downloading a piece
+                                for pid in list(self.neighborSockets.keys()):
+                                    self.updateInterest(pid)
 
                             self.requestLock.acquire()
 
