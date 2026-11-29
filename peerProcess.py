@@ -51,7 +51,7 @@ class PeerProcess:
         self.selfInfo, self.peerInfo = loadPeerInfo(peerID)
 
         # Error return on loading either config file. Print statement will clarify which/why
-        if not self.selfInfo or self.peerID == "-1" or self.selfInfo == "-1":
+        if not self.selfInfo or self.commonConfig == "-1" or self.selfInfo == -1:
             sys.exit(1)
 
         # Use peerLogger class to init log file and log messages
@@ -359,8 +359,8 @@ class PeerProcess:
                             peerSocket.sendall(messages.create_choke_message())
                     except Exception as e:
                         print(f"Failed to get socket of Peer {selectedPeerID}: {e}")
-                # Set peerID in neighborsChoked dict to be true
-                self.neighborsChoked[selectedPeerID] = True
+                    # Set peerID in neighborsChoked dict to be true
+                    self.neighborsChoked[selectedPeerID] = True
 
             # Set preferredNeighbors list to new preferred neighbors
             self.preferredNeighbors = tempPreferredNeighbors
@@ -437,9 +437,6 @@ class PeerProcess:
     def messageExchange(self, peerID, clientSocket):
         try:
             while True:
-                # TODO: REMOVE TEMP TEST MESSAGE
-                print(f"Peer {self.peerID} waiting for a message from {peerID}")
-
                 msgType, payload = messages.read_message(clientSocket)
 
                 if msgType is None:
@@ -475,9 +472,9 @@ class PeerProcess:
                         self.logger.log_interested_message(peerID)
                         self.peerInterested[peerID] = True
 
-                        # TODO: TEMP to test message exchange
-                        for loopID, loopSocket in self.neighborSockets.items():
-                            loopSocket.sendall(messages.create_unchoke_message())
+                        # TODO: commented test message
+                        #for loopID, loopSocket in self.neighborSockets.items():
+                        #    loopSocket.sendall(messages.create_unchoke_message())
                     case messages.NotInterested:
                         self.logger.log_not_interested_message(peerID)
                         self.peerInterested[peerID] = False
@@ -556,10 +553,11 @@ class PeerProcess:
 
                                 self.updateHave(pieceIndex) #updates whatever respective component there
 
-                                print(f"successfully downloaded {pieceIndex}")
+                                num_pieces = self.fileManager.get_count_owned_pieces()
+                                self.logger.log_downloading_piece(peerID, pieceIndex, num_pieces)
 
                                 if self.fileManager.is_complete():
-                                    print(f"{self.peerID} download complete")
+                                    self.logger.log_completed_download()
 
                             self.requestLock.acquire()
 
