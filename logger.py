@@ -35,7 +35,12 @@ class Logger:
         return self.write_log(message)
 
     def log_change_preferred_neighbor(self, preferred_neighbor_list):
-        message = f"Peer {self.peer_id} has the preferred neighbors {preferred_neighbor_list}."
+        #  Peer [peer_ID] has the preferred neighbors [preferred neighbor ID list].
+        # [preferred neighbor list] is the list of peer IDs separated by comma ‘,’
+
+        # each peer_id in the list will have a ", " added between them
+        commas = ", ".join(str(peerID) for peerID in preferred_neighbor_list)
+        message = f"Peer {self.peer_id} has the preferred neighbors {commas}."
         return self.write_log(message)
 
     def log_change_optimistic_unchoke(self, neighbor_id):
