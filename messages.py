@@ -151,26 +151,27 @@ def read_message(recvSocket):
     try:
         # Get header of message length
         numBytes = recvSocket.recv(4)
-
-        # Sanity check. Can read message length
-        if len(numBytes) < 4:
+        if numBytes is None:
             return None, None
 
         # Message interpreting: https://www.geeksforgeeks.org/python/to-bytes-in-python/
         # bytearray reference: https://www.geeksforgeeks.org/python/python-bytearray-function/
         length = int.from_bytes(numBytes, 'big')
+        if length < 1:
+            return None, None
 
-        data = bytearray()
-        while len(data) < length:
-            packet = recvSocket.recv(length - len(data))
-            if not packet:
-                return None, None
-            data.extend(packet)
+        # read full message body (1 byte + msg payload)
+        data = recv_exact(recvSocket, length)
+        if data is None:
+            return None, None
 
-        type = data[0]
-        payload = bytes(data[1:])
+        msgType = data[0]
+        payload = data[1:]
 
-        return type, payload
+        return msgType, payload
+    except (ConnectionResetError, BrokenPipeError, OSError):
+        # expected when a neighbor closes or local shutdown closes the socket
+        return None, None
     except Exception as e:
         print(f"DEBUG EXCEPTION IN read_message: {e}")
         return None, None
