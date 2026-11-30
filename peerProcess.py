@@ -56,7 +56,7 @@ class PeerProcess:
         self.selfInfo, self.peerInfo = loadPeerInfo(peerID)
 
         # Error return on loading either config file. Print statement will clarify which/why
-        if not self.selfInfo or self.commonConfig == "-1" or self.selfInfo == -1:
+        if not self.selfInfo or self.commonConfig == "-1" or self.selfInfo == "-1":
             print(f"Error: Failed to load configuration files")
             sys.exit(1)
         
@@ -104,7 +104,6 @@ class PeerProcess:
         self.socketLocks = {}
         self.chokedByNeighbor = {}
         self.requestedPieces = {}
-        self.requestPieces = self.requestedPieces
 
         # choking/unchoking state
         self.k = int(self.commonConfig["NumberOfPreferredNeighbors"])
@@ -112,7 +111,6 @@ class PeerProcess:
         self.optimisticInterval = int(self.commonConfig["OptimisticUnchokingInterval"])
         self.sendLock = threading.Lock()
         self.pieceLock = threading.Lock()
-        self.requestLock = threading.Lock()
         self.preferredNeighbors = []
         self.bytesDownloadedFromNeighbor = {}
         self.neighborsChoked = {}
@@ -161,21 +159,19 @@ class PeerProcess:
     # Start timers for preferred and optimistic neighbor selection.
     def startTimers(self):
         def preferredNeighborSelection():
-            while not self.isFinished():
-                time.sleep(self.unchokingInterval)
+            while not self.shutdownEvent.wait(self.unchokingInterval):
                 if self.isFinished():
                     break
                 self.handlePreferredNeighbors(self.k)
 
         def optimisticTimeLoop():
-            while not self.isFinished():
-                time.sleep(self.optimisticInterval)
+            while not self.shutdownEvent.wait(self.optimisticInterval):
                 if self.isFinished():
                     break
                 self.handleOptimisticallyUnchoked()
 
-        start_new_thread(preferredNeighborSelection, ())
-        start_new_thread(optimisticTimeLoop, ())
+        threading.Thread(target=preferredNeighborSelection, daemon=True).start()
+        threading.Thread(target=optimisticTimeLoop, daemon=True).start()
 
     def run(self):
         try:
@@ -303,6 +299,7 @@ class PeerProcess:
         for activePeerID, info in self.peerInfo.items():
             if activePeerID < self.peerID:
                 while not self.shutdownEvent.is_set():
+                    mySocket = None
                     try:
                         mySocket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                         mySocket.connect((info["hostname"], info["port"]))
@@ -350,19 +347,15 @@ class PeerProcess:
 
     # Helper function to select a random piece to request
     def requestMissingPiece(self, neighborID):
-        #initially acquires lock before doing anything else
-        self.requestLock.acquire()
-
-        # beginning of try-catch block
-        try:
-            #tests each neighborid to check for contents returned
-            if neighborID in self.requestPieces:
+        with self.stateLock:
+            if neighborID in self.requestedPieces:
                 return None
 
             if neighborID not in self.neighborBitfields:
                 return None
 
             neighborField = self.neighborBitfields[neighborID]
+            inFlight = set(self.requestedPieces.values())
             piecesAvailable = []
 
             for pieceIndex in range(self.pieceCount):
@@ -374,20 +367,16 @@ class PeerProcess:
 
                 selfByte = (self.bitfield[byteIndex] >> bitIndex) & 1
                 neighborByte = (neighborField[byteIndex] >> bitIndex) & 1
-                alreadyRequested = pieceIndex in self.requestPieces.values()
 
-                if selfByte == 0 and neighborByte == 1 and not alreadyRequested:
+                if selfByte == 0 and neighborByte == 1 and pieceIndex not in inFlight:
                     piecesAvailable.append(pieceIndex)
 
             if not piecesAvailable:
                 return None
 
             selectedPiece = random.choice(piecesAvailable)
-            self.requestPieces[neighborID] = selectedPiece
+            self.requestedPieces[neighborID] = selectedPiece
             return selectedPiece
-
-        finally:
-            self.requestLock.release()
 
     def send(self, sock, msg):
         with self.sendLock:
@@ -415,87 +404,92 @@ class PeerProcess:
     # This function is responsible for handling the choking/unchoking of neighbors
     # Will choke/unchoke neighbors and send messages when appropriate
     def handlePreferredNeighbors(self, k):
-        with self.stateLock:
-            # Get list of preferredNeighbors and store in temporary list
-            tempPreferredNeighbors = self.generatePreferences(k)
-            # Send unchoke messages to respective peers
-            for selectedPeerID in tempPreferredNeighbors:
-                # Only send unchoke message if peer was not already in preferred neighbors
-                if self.neighborsChoked.get(selectedPeerID, True):
-                    #Try sending unchoke message
-                    try:
-                        peerSocket = self.neighborSockets.get(selectedPeerID)
-                        if peerSocket:
-                            self.send(peerSocket, messages.create_unchoke_message())
-                    except Exception as e:
-                        print(f"Failed to get socket of Peer {selectedPeerID}: {e}")
+        toUnchoke = []
+        toChoke = []
+        logList = None
 
-                # Set peerID in neighborsChoked dict to be false
+        with self.stateLock:
+            tempPreferredNeighbors = self.generatePreferences(k)
+
+            for selectedPeerID in tempPreferredNeighbors:
+                if self.neighborsChoked.get(selectedPeerID, True):
+                    toUnchoke.append(selectedPeerID)
                 self.neighborsChoked[selectedPeerID] = False
 
-            # Send choke messages to respective peers
             for selectedPeerID in self.preferredNeighbors:
-                # Only send choked message if peer was unselected as a preferred neighbor
                 if selectedPeerID not in tempPreferredNeighbors and selectedPeerID != self.optimisticUnchokedPeer:
-                    #Try sending choke message
-                    try:
-                        peerSocket = self.neighborSockets.get(selectedPeerID)
-                        if peerSocket:
-                            self.send(peerSocket, messages.create_choke_message())
-                    except Exception as e:
-                        print(f"Failed to get socket of Peer {selectedPeerID}: {e}")
-                    # Set peerID in neighborsChoked dict to be true
+                    toChoke.append(selectedPeerID)
                     self.neighborsChoked[selectedPeerID] = True
 
-            # Set preferredNeighbors list to new preferred neighbors
             self.preferredNeighbors = tempPreferredNeighbors
 
-            # Reset download speeds dictionary
+            # only log when at least one preferred neighbor is selected
+            if tempPreferredNeighbors:
+                logList = list(tempPreferredNeighbors)
+
+            # reset download counters for the next unchoking interval
             for peerID in list(self.bytesDownloadedFromNeighbor.keys()):
                 self.bytesDownloadedFromNeighbor[peerID] = 0
 
-        # Log changes
-        self.logger.log_change_preferred_neighbor(list(self.preferredNeighbors))
+        # send messages outside stateLock to avoid deadlocks and lock conflicts
+        unchokeMsg = messages.create_unchoke_message()
+        chokeMsg = messages.create_choke_message()
+        for pid in toUnchoke:
+            self.sendMessage(pid, unchokeMsg)
+        for pid in toChoke:
+            self.sendMessage(pid, chokeMsg)
+
+        if logList:
+            self.logger.log_change_preferred_neighbor(logList)
 
     # Function that handles determining the optimistically unchoked neighbor
     def handleOptimisticallyUnchoked(self):
+        peerToUnchoke = None
+        peerToChoke = None
+
         with self.stateLock:
-            # Put all candidates in a list, recall that candidates must be choked neighbors interested in our data
-            candidates = [peerID for peerID, isInterested in self.peerInterested.items() if isInterested and self.neighborsChoked.get(peerID, True) and peerID in self.neighborSockets]
-            # Return early if we can't find candidates
-            if not candidates:
-                return
+            candidates = [
+                peerID for peerID, isInterested in self.neighborInterestedInMe.items()
+                if isInterested and self.neighborsChoked.get(peerID, True) and peerID in self.neighborSockets
+            ]
 
             previousOptimalPeer = self.optimisticUnchokedPeer
-            chosenPeer = random.choice(candidates)
-            self.optimisticUnchokedPeer = chosenPeer
-            self.neighborsChoked[chosenPeer] = False
 
-            # Send unchoke message to new optimistic neighbor
-            try:
-                peerSocket = self.neighborSockets.get(chosenPeer)
-                if peerSocket:
-                    self.send(peerSocket, messages.create_unchoke_message())
-            except Exception as e:
-                print(f"Failed to get socket of Peer {chosenPeer}: {e}")
+            if not candidates:
+                # If previous optimistic peer is no longer interested and not preferred, choke it
+                if (
+                    previousOptimalPeer is not None
+                    and not self.neighborInterestedInMe.get(previousOptimalPeer, False)
+                    and previousOptimalPeer not in self.preferredNeighbors
+                ):
+                    self.neighborsChoked[previousOptimalPeer] = True
+                    self.optimisticUnchokedPeer = None
+                    peerToChoke = previousOptimalPeer
+            else:
+                chosenPeer = random.choice(candidates)
+                self.optimisticUnchokedPeer = chosenPeer
+                self.neighborsChoked[chosenPeer] = False
+                peerToUnchoke = chosenPeer
 
-            # Send choke message to previous optimistic neighbor if it is no longer preferred
-            if previousOptimalPeer is not None and previousOptimalPeer != chosenPeer and previousOptimalPeer not in self.preferredNeighbors:
-                try:
-                    peerSocket = self.neighborSockets.get(previousOptimalPeer)
-                    if peerSocket:
-                        self.send(peerSocket, messages.create_choke_message())
-                except Exception as e:
-                    print(f"Failed to get socket of Peer {previousOptimalPeer}: {e}")
-                self.neighborsChoked[previousOptimalPeer] = True
+                if (
+                    previousOptimalPeer is not None
+                    and previousOptimalPeer != chosenPeer
+                    and previousOptimalPeer not in self.preferredNeighbors
+                ):
+                    self.neighborsChoked[previousOptimalPeer] = True
+                    peerToChoke = previousOptimalPeer
 
-            # Log change in optimistically unchoked neighbor
-            self.logger.log_change_optimistic_unchoke(chosenPeer)
+        if peerToUnchoke is not None:
+            self.sendMessage(peerToUnchoke, messages.create_unchoke_message())
+            self.logger.log_change_optimistic_unchoke(peerToUnchoke)
+        if peerToChoke is not None:
+            self.sendMessage(peerToChoke, messages.create_choke_message())
 
     # Helper Function that returns a list of the peerIDs of preferred neighbors
     def generatePreferences(self, k):
         # Create temporary list populated only with interested neighbors peerID
-        neighborsInterested = [key for key, value in self.peerInterested.items() if value is True]
+        neighborsInterested = [key for key, value in self.neighborInterestedInMe.items()
+        if value is True and key in self.neighborSockets]
 
         # Check if k is less than number of peers interested, and return all neighbors if true
         if(len(neighborsInterested) < k):
@@ -553,9 +547,6 @@ class PeerProcess:
                         self.logger.log_interested_message(peerID)
                         with self.stateLock:
                             self.neighborInterestedInMe[peerID] = True
-
-                        # TODO temporary unchoke for testing until choking intervals are plugged in
-                        self.sendMessage(peerID, messages.create_unchoke_message())
 
                     case messages.NotInterested:
                         self.logger.log_not_interested_message(peerID)
@@ -621,7 +612,11 @@ class PeerProcess:
                     case messages.Request:
                         if len(payload) < 4:
                             continue
-                        # TODO: enforce choking, only send piece if peerID is currently in preferredNeighbors or == optimisticNeighbor
+                        with self.stateLock:
+                            isAllowed = (peerID in self.preferredNeighbors or peerID == self.optimisticUnchokedPeer)
+                        if not isAllowed:
+                            continue
+
                         index = int.from_bytes(payload[:4], 'big')
                         content = self.fileManager.read_piece(index)
                         if content is not None:
@@ -639,6 +634,7 @@ class PeerProcess:
                         except (ValueError, IndexError) as e:
                             print(f"Error writing piece {pieceIndex} from peer {peerID}: {e}")
                             with self.stateLock:
+                                self.bytesDownloadedFromNeighbor[peerID] = (self.bytesDownloadedFromNeighbor.get(peerID, 0) + len(pieceContent))
                                 if self.requestedPieces.get(peerID) == pieceIndex:
                                     del self.requestedPieces[peerID]
                             continue
