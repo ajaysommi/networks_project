@@ -712,7 +712,6 @@ class PeerProcess:
         if self.shutdownEvent.is_set():
             return
         self.shutdownEvent.set()
-        # TODO: stop/cancel choking and optimistic unchoking interval timers here once implemented
 
         # close listening socket to unblock accept()
         if self.serverSocket is not None:
